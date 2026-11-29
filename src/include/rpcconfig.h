@@ -8,7 +8,7 @@ public:
     // 每次加载会替换现有配置，同一文件内重复键以后出现的值为准
     void LoadConfigFile(const char *config_file);
 
-    // 读取配置，key 不存在时打一条 error 日志并返回空串
+    // 读取必需配置项，key 不存在时记录错误并返回空串
     std::string Load(const std::string &key);
 
     // 读取可选配置：key 不存在/为空时返回 def，不刷日志

@@ -30,7 +30,7 @@ public:
     bool Start(double timeoutSec = 10.0);
     bool connected() const;
 
-    // 注册会话建立回调。已连接时也会异步收到当前会话通知
+    // 注册会话建立回调，已连接时也会异步收到当前会话通知
     void addSessionCallback(void *owner, SessionCallback callback);
     // 删除指定 owner 的全部会话回调
     void removeSessionCallbacks(void *owner);
@@ -45,8 +45,8 @@ public:
     // 读取节点数据，失败时记录日志并返回空字符串
     std::string GetData(const char *path);
 
-    // 获取子节点名称并注册一次性 watch。变化时在后台线程调用 onChange
-    // 回调需再次调用本函数以续订 watch。返回 true 表示本次读取成功
+    // 获取子节点名称并订阅一次性变更通知，通知在后台线程执行
+    // 变更后需再次调用本函数续订，返回值表示本次读取是否成功
     bool GetChildrenData(const char *path,
                          std::vector<std::string> &children,
                          std::function<void()> onChange);

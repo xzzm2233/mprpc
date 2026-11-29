@@ -16,7 +16,7 @@ static bool IsValidRpcFrameHeader(const RpcFrameHeader &header)
         return false;
     }
 
-    // 控制帧不携带 body，新字段对旧 protobuf peer 仍是可忽略的未知字段
+    // 控制帧不携带请求体，新字段对旧版 protobuf 对端仍是可忽略的未知字段
     if (header.control() != 0)
     {
         return header.control() == kRpcFrameControlCancel &&
@@ -52,7 +52,7 @@ bool DecodeRpcFrameHeader(const char *data, size_t len,
 size_t BeginEncodeRpcFrame(const RpcFrameHeader &header, size_t bodyLen,
                            std::string *out)
 {
-    // args_size 必须与实际 body 长度一致，避免帧长度字段和数据不符
+    // RpcHeader.args_size 必须与实际请求体长度一致，避免帧长度字段和数据不符
     if (out == nullptr || bodyLen > kRpcFrameMaxBodySize ||
         bodyLen > std::numeric_limits<uint32_t>::max() ||
         header.args_size() != bodyLen || !IsValidRpcFrameHeader(header))

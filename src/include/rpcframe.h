@@ -8,9 +8,9 @@
 
 // 单帧限制：解析网络数据前先校验，避免异常长度导致过量分配
 const uint32_t kRpcFrameMaxHeaderSize = 1u * 1024 * 1024;      // 单个 protobuf 帧头长度上限
-const uint32_t kRpcFrameMaxBodySize = 64u * 1024 * 1024;       // 单个请求或响应 body 长度上限
-const uint32_t kRpcFrameFlagCompressed = 0x0001;               // body 使用 Zstandard 压缩
-const uint32_t kRpcFrameControlCancel = 1;                     // control 字段：协作式取消通知
+const uint32_t kRpcFrameMaxBodySize = 64u * 1024 * 1024;       // 单个请求或响应的 args_size 上限
+const uint32_t kRpcFrameFlagCompressed = 0x0001;               // 请求或响应消息体使用 Zstandard 压缩
+const uint32_t kRpcFrameControlCancel = 1;                     // RpcHeader.control 字段：协作式取消通知
 const size_t kRpcFrameInvalidOffset = static_cast<size_t>(-1); // 帧编码失败时的哨兵偏移
 
 // 与 RpcHeader.err_code 共用的 RPC 错误码
@@ -21,17 +21,17 @@ enum RpcFrameErrCode : int32_t
     kRpcFrameNotFound = 404,         // 服务或方法不存在
     kRpcFrameCanceled = 499,         // 调用被协作取消
     kRpcFrameServerBusy = 429,       // 服务端容量或背压拒绝
-    kRpcFrameDeadlineExceeded = 408, // 调用 deadline 已耗尽
+    kRpcFrameDeadlineExceeded = 408, // 调用 deadline_ms 已耗尽
     kRpcFrameServerErr = 500,        // 服务端处理失败
 };
 
 typedef mprpc::RpcHeader RpcFrameHeader;
 
-// 解码 protobuf 帧头，并校验长度、压缩标记和 body 大小
+// 解码 protobuf 帧头，并校验 args_size、raw_size 和压缩标记
 bool DecodeRpcFrameHeader(const char *data, size_t len, RpcFrameHeader *header);
 
 // 写入 4 字节大端帧头长度、protobuf 帧头及预留 body 空间
-// 返回 body 写入偏移，参数非法时返回 kRpcFrameInvalidOffset
+// 返回消息体写入偏移，参数非法时返回 kRpcFrameInvalidOffset
 size_t BeginEncodeRpcFrame(const RpcFrameHeader &header, size_t bodyLen,
                            std::string *out);
 
@@ -45,7 +45,7 @@ enum class RpcFrameFeedResult
 
 struct RpcFrame
 {
-    // 每条 TCP 连接持有一个解析状态，按长度前缀、帧头、body 依次推进
+    // 每条 TCP 连接持有一个解析状态，按长度前缀、帧头和消息体依次推进
     enum Stage
     {
         kSize,
@@ -61,12 +61,12 @@ struct RpcFrame
     // 丢弃当前帧进度，准备解析下一帧
     void reset() { *this = RpcFrame(); }
 
-    // body 在当前可读缓冲区中的起始地址
+    // body() 返回当前可读缓冲区中的消息体起始地址
     const char *body(const char *readableBase) const
     {
         return readableBase + 4 + headerSize;
     }
-    // 返回长度前缀、帧头和 body 的总字节数
+    // 返回长度前缀、帧头和 args_size 消息体的总字节数
     size_t totalSize() const
     {
         return 4u + headerSize + header.args_size();
@@ -77,7 +77,7 @@ struct RpcFrame
 RpcFrameFeedResult FeedRpcFrame(const char *data, size_t readable,
                                 RpcFrame *frame);
 
-// Zstandard body 压缩/解压辅助函数
+// Zstandard 消息体压缩和解压辅助函数
 size_t RpcFrameCompressBound(size_t srcLen);
 // dstCap 是目标缓冲区容量，成功时通过 outLen 返回实际压缩长度
 bool CompressRpcFrameBody(const void *src, size_t srcLen, void *dst,

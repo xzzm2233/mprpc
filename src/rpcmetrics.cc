@@ -33,7 +33,7 @@ RpcMetrics &RpcMetrics::instance()
 RpcMetrics::Entry *RpcMetrics::get(const std::string &scope,
                                    const std::string &method)
 {
-    // Entry 创建后由 unique_ptr 固定持有，返回的地址在后续插入中保持稳定
+    // Entry 创建后由 unique_ptr 固定持有，后续插入不会改变其地址
     std::string key(scope);
     key.push_back('|');
     key.append(method);
@@ -44,7 +44,7 @@ RpcMetrics::Entry *RpcMetrics::get(const std::string &scope,
     {
         return metricsEntry->second.get();
     }
-    // 保持方法标签集合有界，无法新增的标签共享 overflow 项
+    // 方法标签数量达到上限后汇总到 overflowEntry_
     if (entries_.size() >= 4096)
     {
         if (!overflowEntry_)
@@ -133,7 +133,7 @@ void RpcMetrics::dump()
         {
             snapshot.emplace_back(metricsEntry.first, metricsEntry.second.get());
         }
-        // overflow 不在标签 map 中，单独加入快照以便仍可观测汇总值
+        // overflowEntry_ 不在标签表中，单独加入快照以便观测汇总值
         if (overflowEntry_)
         {
             snapshot.emplace_back("__overflow__", overflowEntry_.get());
@@ -162,7 +162,7 @@ void RpcMetrics::dump()
             histogramCount += metricsEntryPointer->buckets[bucketIndex].load(std::memory_order_relaxed);
         }
 
-        // 用直方图分位数（上界），hist 为 0 时给 -1
+        // 用直方图分位数上界估算，histogramCount 为 0 时返回 -1
         // 直方图只提供分桶上界的近似分位数
         auto quantile = [&](double quantileFraction) -> int64_t
         {

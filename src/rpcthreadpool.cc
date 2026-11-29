@@ -16,7 +16,7 @@ RpcThreadPool::~RpcThreadPool()
 
 void RpcThreadPool::start()
 {
-    // 持锁创建线程，保证并发 start 不会重复启动工作线程
+    // 持锁创建线程，保证并发调用 start() 不会重复启动工作线程
     std::lock_guard<std::mutex> lock(mu_);
     if (!workers_.empty())
     {
@@ -33,7 +33,7 @@ void RpcThreadPool::start()
 
 void RpcThreadPool::stop()
 {
-    // 设置停止标志并唤醒所有线程，worker 会先完成已排队任务再退出
+    // 设置停止标志并唤醒所有线程，工作线程会先完成已排队任务再退出
     {
         std::lock_guard<std::mutex> lock(mu_);
         if (stopping_ && workers_.empty())
@@ -87,7 +87,7 @@ void RpcThreadPool::workerLoop()
                      { return stopping_ || !queue_.empty(); });
             if (queue_.empty())
             {
-                // stop 时：队列已排空，退出
+                // stop() 时队列已排空，工作线程退出
                 return;
             }
             task = std::move(queue_.front());

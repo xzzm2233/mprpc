@@ -2,7 +2,7 @@
 
 #include <chrono>
 
-// deadline 计算必须使用单调时钟，避免系统时间校准影响剩余预算
+// deadlineMs_ 使用单调时钟计算，避免系统时间校准影响剩余预算
 int64_t MprpcController::steadyNowNs()
 {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -154,11 +154,11 @@ void MprpcController::SetDeadline(uint32_t deadlineMs)
 
 int64_t MprpcController::RemainingMs() const
 {
-    // 返回剩余预算，负值表示未设置 deadline，零表示已超时
+    // 返回剩余预算，负值表示 deadlineMs_ 未设置，零表示已超时
     const int64_t budget = deadlineMs_.load(std::memory_order_relaxed);
     if (budget == 0)
     {
-        return -1; // 无 deadline
+        return -1; // deadlineMs_ 未设置
     }
     const int64_t start = deadlineStartNs_.load(std::memory_order_relaxed);
     if (start == 0)

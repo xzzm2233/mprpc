@@ -1,6 +1,6 @@
 #pragma once
 // 轻量 RPC 指标：按方法统计 QPS / 错误 / 超时 / 在途数 / 延迟分位数
-// 全进程单例，无锁读取（entry 创建后地址稳定），dump 输出到日志
+// 全进程单例，Entry 创建后地址稳定，可无锁读取，dump() 输出到日志
 
 #include <atomic>
 #include <cstdint>
@@ -15,7 +15,7 @@ class RpcMetrics
 public:
     static RpcMetrics &instance();
 
-    // scope 区分 client/server，method 为服务方法或内部事件名
+    // scope 用 client/server 区分客户端和服务端，method 表示服务方法或内部事件名
     void record(const std::string &scope, const std::string &method,
                 int64_t latencyNs, bool ok, bool timeout, bool busy);
 
@@ -29,7 +29,7 @@ public:
 private:
     RpcMetrics() = default;
 
-    // 延迟直方图：64ns ~ 2^35ns(约34s)，对数分桶
+    // 延迟直方图：64ns 至 2^35ns（约 34 秒），使用对数分桶
     static constexpr int kBaseBucket = 6;
     static constexpr int kBucketCount = 30;
 
@@ -50,7 +50,7 @@ private:
     static int bucketOf(int64_t ns);
 
     std::mutex mu_;                                         // 保护指标条目表及条目创建
-    std::map<std::string, std::unique_ptr<Entry>> entries_; // scope 和 method 对应的指标条目
+    std::map<std::string, std::unique_ptr<Entry>> entries_; // 按 scope 和 method 保存指标条目
     // 方法维度达到上限后汇总到此项，避免指标标签导致内存无限增长
     std::unique_ptr<Entry> overflowEntry_;
 };

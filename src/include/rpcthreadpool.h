@@ -1,5 +1,5 @@
 #pragma once
-// 有界业务线程池：把耗时的业务 handler 从 IO 线程剥离
+// 有界业务线程池：把耗时的业务处理从 IO 线程剥离
 // 队列满时 submit 返回 false，由上层做准入控制（返回 429）
 
 #include <atomic>

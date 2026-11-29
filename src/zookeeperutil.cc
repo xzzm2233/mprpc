@@ -126,7 +126,7 @@ void ZkClient::handleSessionEvent(int state)
         return;
     }
 
-    // DISCONNECTED / CONNECTING / ASSOCIATING...
+    // 断开连接、正在连接或正在关联等状态
     {
         std::lock_guard<std::mutex> lock(watchMu_);
         for (auto &watch : watches_)

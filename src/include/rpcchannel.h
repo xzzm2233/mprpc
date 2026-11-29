@@ -97,13 +97,14 @@ private:
     std::unordered_map<uint64_t, std::shared_ptr<PendingCall>> m_pendingCalls; // 按请求 ID 保存待完成调用
     RpcFrame responseFrame_;                                                   // 按连接保留响应半包解析进度
 
-    // 暂存尚未发送的请求包，连接建立后按 req_id 检查 pending 状态再发送
+    // 暂存尚未发送的请求包，连接建立后按 req_id 检查 m_pendingCalls 再发送
     std::vector<std::pair<uint64_t, std::string>> m_unsentPackets; // 等待发送的请求 ID 与数据包
     // 发现实例摘除时，在连接真正断开后通知外层回收子通道
     std::function<void()> disconnectedCallback_; // TCP 断连时通知发现通道回收客户端
 };
 
-// 通过 ZooKeeper 的 /service/method 子节点发现实例，并按请求轮询实例
+// 通过 ZooKeeper 的服务和方法子节点发现实例，并按请求轮询实例
+// 参数 serviceName 使用包含包名的 protobuf 完整名称
 // 构造时最多等待 ZooKeeper 连接超时，调用期间应由 std::shared_ptr 保持对象有效
 class MprpcDiscoveryChannel : public google::protobuf::RpcChannel,
                               public std::enable_shared_from_this<MprpcDiscoveryChannel>

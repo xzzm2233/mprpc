@@ -27,7 +27,7 @@ public:
     // 查询当前调用是否已请求取消
     bool IsCanceled() const;
 
-    // 客户端取消会通知服务端，服务端 handler 应检查 IsCanceled() 或注册回调，
+    // 客户端取消会通知服务端，服务端 Service::CallMethod() 应检查 IsCanceled() 或注册回调，
     // 取消是协作式的，不会强制终止正在运行的业务线程
     // 回调在触发取消的线程执行，若注册时已取消则在注册线程立即执行
     void setCancelCallback(std::function<void()> cb);
@@ -37,10 +37,10 @@ public:
     void SetRpcTimeoutMs(int64_t ms);
     int64_t RpcTimeoutMs() const;
 
-    // ---- 服务端侧：上游透传过来的 deadline ----
+    // ---- 服务端侧：上游透传的 deadline_ms ----
     // 收到请求时调用：记录剩余预算与起始时刻
     void SetDeadline(uint32_t deadlineMs);
-    // 剩余预算（毫秒），返回 <0 表示从未设置 deadline（无限制）
+    // 剩余预算（毫秒），返回 <0 表示 deadlineMs_ 未设置（无限制）
     // 已经超时则返回 0
     int64_t RemainingMs() const;
     bool HasDeadline() const { return deadlineMs_.load(std::memory_order_relaxed) > 0; }
@@ -64,8 +64,8 @@ private:
     std::vector<google::protobuf::Closure *> m_cancelNotifications; // 等待取消通知的 protobuf 回调
 
     std::atomic<int64_t> rpcTimeoutMs_{0};    // 客户端超时配置，0 表示通道默认值
-    std::atomic<int64_t> deadlineMs_{0};      // 上游透传的 deadline 剩余预算
-    std::atomic<int64_t> deadlineStartNs_{0}; // 服务端记录 deadline 的单调时钟起点
+    std::atomic<int64_t> deadlineMs_{0};      // 上游透传的剩余调用预算
+    std::atomic<int64_t> deadlineStartNs_{0}; // 服务端记录 deadlineMs_ 的单调时钟起点
     std::atomic<uint64_t> traceId_{0};        // 请求追踪标识
     std::atomic<bool> idempotent_{false};     // 调用方标记幂等，但框架不据此自动重试
 

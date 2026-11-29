@@ -6,6 +6,7 @@
 #include "zookeeperutil.h"
 
 #include <mymuduo/Logger.h>
+#include <mymuduo/TimerId.h>
 
 #include <zstd.h>
 
@@ -18,28 +19,15 @@
 #include <thread>
 #include <utility>
 
+// 收到部分帧后等待剩余数据的最长时间
+static const double kRpcFrameReceiveTimeoutSec = 30.0;
+
 struct RpcActiveCall
 {
     std::shared_ptr<MprpcController> controller; // 本次活动调用的控制器
     // 0=活动，1=已请求取消，2=已完成，CAS 决定取消与完成的先后
     std::atomic<int> state{0};
 };
-
-// 每个 IO loop 线程独立维护连接解析状态，同一连接的事件固定由同一 loop 处理
-// 每个 IO 线程自己的连接解析状态
-// muduo 保证一条连接的读写事件固定落在同一个 loop 线程，因此无需加锁
-struct RpcProviderConnState
-{
-    RpcFrame frame;
-    std::shared_ptr<RpcConnStats> stats;
-};
-
-static std::unordered_map<const TcpConnection *, RpcProviderConnState> &
-RpcProviderConnStates()
-{
-    static thread_local std::unordered_map<const TcpConnection *, RpcProviderConnState> states;
-    return states;
-}
 
 static int64_t RpcProviderSteadyNowNs()
 {
@@ -51,7 +39,7 @@ static int64_t RpcProviderSteadyNowNs()
 template <typename T>
 static bool TryReserveAtomic(std::atomic<T> &counter, T amount, T limit)
 {
-    // CAS 在并发 IO loop 间原子预留容量，避免“先检查再递增”超出上限
+    // 原子比较交换可在多个 IO EventLoop 间预留容量，避免超出上限
     if (amount > limit)
     {
         return false;
@@ -137,6 +125,24 @@ struct RpcQuotaReservation
     }
 };
 
+// 每个 IO 线程独立维护连接解析状态和未完成帧的资源预留
+struct RpcProviderConnState
+{
+    RpcFrame frame;
+    std::shared_ptr<RpcConnStats> stats;
+    std::unique_ptr<RpcQuotaReservation> frameReservation;
+    TimerId frameTimer;
+    bool frameTimerArmed = false;
+    bool frameAborted = false;
+};
+
+static std::unordered_map<const TcpConnection *, RpcProviderConnState> &
+RpcProviderConnStates()
+{
+    static thread_local std::unordered_map<const TcpConnection *, RpcProviderConnState> states;
+    return states;
+}
+
 // 注册到 ZK 的一个节点
 struct RpcProviderZkNode
 {
@@ -156,7 +162,7 @@ void RpcProvider::NotifyService(google::protobuf::Service *service)
     const google::protobuf::ServiceDescriptor *serviceDesc = service->GetDescriptor();
 
     ServiceInfo info;
-    info.name = serviceDesc->name();
+    info.name = serviceDesc->full_name();
     info.service = service;
 
     LOG_INFO("service_name:%s:", info.name.c_str());
@@ -199,7 +205,7 @@ void RpcProvider::Run()
 
     m_ioThreads = config.LoadInt("rpcserveriothreads", 4, 1, 256);
     m_maxInflight = config.LoadInt("rpcmaxinflight", 1024, 1, INT_MAX);
-    // 新增全局并发及 payload 字节预算，旧 rpcmaxinflight 仍是连接级限制
+    // 新增全局并发及请求体字节预算，旧 rpcmaxinflight 仍是连接级限制
     m_maxGlobalInflight =
         config.LoadInt("rpcmaxglobalinflight", 8192, 1, INT_MAX);
     m_maxGlobalInflightBytes = static_cast<size_t>(
@@ -306,7 +312,7 @@ void RpcProvider::Run()
     server.start();
     m_eventLoop.loop();
 
-    // ---- loop 退出，回收资源 ----
+    // ---- EventLoop 退出，回收资源 ----
     if (useZk)
     {
         ZkClient::global().removeSessionCallbacks(this);
@@ -342,7 +348,7 @@ void RpcProvider::OnConnection(const TcpConnectionPtr &conn)
     }
     else
     {
-        // 连接关闭时通知仍在运行的 handler 协作取消，避免孤儿业务继续工作
+        // 连接关闭时通知仍在运行的业务处理协作取消，避免孤儿业务继续工作
         std::vector<std::shared_ptr<RpcActiveCall>> activeCalls;
         auto connectionStateIterator = RpcProviderConnStates().find(conn.get());
         if (connectionStateIterator != RpcProviderConnStates().end() &&
@@ -366,6 +372,11 @@ void RpcProvider::OnConnection(const TcpConnectionPtr &conn)
             {
                 activeCall->controller->StartCancel();
             }
+        }
+        if (connectionStateIterator != RpcProviderConnStates().end() &&
+            connectionStateIterator->second.frameTimerArmed)
+        {
+            conn->getLoop()->cancel(connectionStateIterator->second.frameTimer);
         }
         RpcProviderConnStates().erase(conn.get());
         LOG_INFO("connection closed: %s", conn->peerAddress().toIpPort().c_str());
@@ -410,7 +421,7 @@ void RpcProvider::OnHighWater(const TcpConnectionPtr &conn, size_t mark)
 
     if (connectionStats.highWaterHits >= 2)
     {
-        // 缓冲已越过水位又再次越过：对端完全不消费，断开保护自己
+        // 输出缓冲再次越过水位：对端未及时读取，断开连接以保护服务端
         LOG_ERROR("peer not draining output buffer (mark=%zu), force close %s",
                   mark, conn->peerAddress().toIpPort().c_str());
         RpcMetrics::instance().record("server", "__backpressure__", 0, false, false, true);
@@ -446,18 +457,20 @@ void RpcProvider::OnMessage(const TcpConnectionPtr &conn,
     if (!connectionState.stats)
         connectionState.stats = std::make_shared<RpcConnStats>();
 
+    if (connectionState.frameAborted)
+    {
+        buffer->retrieveAll();
+        return;
+    }
+
     for (;;)
     {
         const char *base = buffer->peek();
         const size_t readable = buffer->readableBytes();
 
-        // 帧头只解析一次：进度保存在 st.frame 里，半包不会反复 parse
+        // 保存帧解析进度，避免半包反复解析帧头
         const RpcFrameFeedResult feedResult =
             FeedRpcFrame(base, readable, &connectionState.frame);
-        if (feedResult == RpcFrameFeedResult::kNeedMore)
-        {
-            return;
-        }
         if (feedResult == RpcFrameFeedResult::kError)
         {
             LOG_ERROR("malformed frame from %s (headerSize=%u), closing",
@@ -466,8 +479,98 @@ void RpcProvider::OnMessage(const TcpConnectionPtr &conn,
             RpcMetrics::instance().record("server", "__badframe__", 0, false, false, false);
             buffer->retrieveAll();
             connectionState.frame.reset();
+            connectionState.frameReservation.reset();
+            if (connectionState.frameTimerArmed)
+            {
+                conn->getLoop()->cancel(connectionState.frameTimer);
+                connectionState.frameTimerArmed = false;
+            }
             conn->shutdown(); // 流已无法定界，只能断开
             return;
+        }
+
+        if (connectionState.frame.stage == RpcFrame::kBody &&
+            connectionState.frame.header.control() == 0 &&
+            !connectionState.frameReservation)
+        {
+            const RpcFrameHeader &header = connectionState.frame.header;
+            const size_t rawBodySize = header.raw_size() == 0
+                                           ? static_cast<size_t>(header.args_size())
+                                           : static_cast<size_t>(header.raw_size());
+            const size_t accountedBytes =
+                static_cast<size_t>(header.args_size()) + rawBodySize;
+            std::unique_ptr<RpcQuotaReservation> reservation(
+                new RpcQuotaReservation(&m_globalInflight, &m_globalInflightBytes,
+                                        connectionState.stats, accountedBytes));
+            if (connectionState.stats->overloaded.load(std::memory_order_relaxed) ||
+                !reservation->acquire(m_maxGlobalInflight, m_maxInflight,
+                                      m_maxGlobalInflightBytes, m_maxConnInflightBytes))
+            {
+                RpcMetrics::instance().record("server", "__admission__", 0,
+                                              false, false, true);
+                SendError(conn, header.req_id(), header.trace_id(),
+                          kRpcFrameServerBusy,
+                          "server busy: inflight or request memory limit");
+                if (feedResult == RpcFrameFeedResult::kReady)
+                {
+                    if (connectionState.frameTimerArmed)
+                    {
+                        conn->getLoop()->cancel(connectionState.frameTimer);
+                        connectionState.frameTimerArmed = false;
+                    }
+                    buffer->retrieve(connectionState.frame.totalSize());
+                    connectionState.frame.reset();
+                    continue;
+                }
+
+                buffer->retrieveAll();
+                connectionState.frame.reset();
+                connectionState.frameAborted = true;
+                if (connectionState.frameTimerArmed)
+                {
+                    conn->getLoop()->cancel(connectionState.frameTimer);
+                    connectionState.frameTimerArmed = false;
+                }
+                conn->shutdown();
+                return;
+            }
+            connectionState.frameReservation = std::move(reservation);
+        }
+
+        if (feedResult == RpcFrameFeedResult::kNeedMore)
+        {
+            if (readable > 0 && !connectionState.frameTimerArmed)
+            {
+                std::weak_ptr<TcpConnection> weakConn = conn;
+                connectionState.frameTimerArmed = true;
+                connectionState.frameTimer = conn->getLoop()->runAfter(
+                    kRpcFrameReceiveTimeoutSec, [weakConn]()
+                    {
+                        std::shared_ptr<TcpConnection> connection = weakConn.lock();
+                        if (!connection)
+                        {
+                            return;
+                        }
+                        auto &states = RpcProviderConnStates();
+                        auto state = states.find(connection.get());
+                        if (state == states.end() || state->second.frameAborted)
+                        {
+                            return;
+                        }
+                        state->second.frameTimerArmed = false;
+                        state->second.frameAborted = true;
+                        LOG_ERROR("incomplete RPC frame timed out from %s",
+                                  connection->peerAddress().toIpPort().c_str());
+                        connection->shutdown();
+                    });
+            }
+            return;
+        }
+
+        if (connectionState.frameTimerArmed)
+        {
+            conn->getLoop()->cancel(connectionState.frameTimer);
+            connectionState.frameTimerArmed = false;
         }
 
         const size_t totalFrameSize = connectionState.frame.totalSize();
@@ -481,14 +584,15 @@ void RpcProvider::OnMessage(const TcpConnectionPtr &conn,
             continue;
         }
 
-        // body 需要拷贝：交给工作线程后，inputBuffer 会被后续读写改写/搬移
+        // requestBody 需要独立拷贝，交给工作线程后连接缓冲区可能被改写或搬移
         std::string requestBody(base + 4 + connectionState.frame.headerSize,
                                 connectionState.frame.header.args_size());
         const int64_t frameStartNs = connectionState.frame.startNs;
         buffer->retrieve(totalFrameSize);
 
         ProcessRequest(conn, connectionState.stats, connectionState.frame,
-                       std::move(requestBody), frameStartNs);
+                       std::move(requestBody), frameStartNs,
+                       std::move(connectionState.frameReservation));
         connectionState.frame.reset();
     }
 }
@@ -497,9 +601,10 @@ void RpcProvider::ProcessRequest(const TcpConnectionPtr &conn,
                                  const std::shared_ptr<RpcConnStats> &stats,
                                  const RpcFrame &frame,
                                  const std::string &args,
-                                 int64_t startNs)
+                                 int64_t startNs,
+                                 std::unique_ptr<RpcQuotaReservation> reservation)
 {
-    // 校验准入、deadline、服务方法及 protobuf body 后再投递业务线程池
+    // 校验准入、deadline_ms、服务方法及 protobuf 请求体后再投递业务线程池
     const RpcFrameHeader &header = frame.header;
     const uint64_t reqId = header.req_id();
     const uint64_t traceId = header.trace_id();
@@ -507,7 +612,7 @@ void RpcProvider::ProcessRequest(const TcpConnectionPtr &conn,
     std::string methodKey = "__unknown_request__";
     const int64_t now = RpcProviderSteadyNowNs();
 
-    // ---- deadline 已耗尽：不再消耗业务资源 ----
+    // ---- deadline_ms 已耗尽：不再消耗业务资源 ----
     int64_t deadlineNs = 0;
     if (header.deadline_ms() > 0)
     {
@@ -545,24 +650,15 @@ void RpcProvider::ProcessRequest(const TcpConnectionPtr &conn,
     google::protobuf::Service *service = serviceEntry->second.service;
     const google::protobuf::MethodDescriptor *method = methodEntry->second;
 
-    // 在解压和分配 protobuf 前预留容量
-    // 同时计入保留的 wire body 和解压后的 body
-    const size_t rawBodySize = header.raw_size() == 0
-                                   ? args.size()
-                                   : static_cast<size_t>(header.raw_size());
-    const size_t accountedBytes = args.size() + rawBodySize;
-    RpcQuotaReservation reservation(&m_globalInflight, &m_globalInflightBytes,
-                                    stats, accountedBytes);
-    if (stats->overloaded.load(std::memory_order_relaxed) ||
-        !reservation.acquire(m_maxGlobalInflight, m_maxInflight,
-                             m_maxGlobalInflightBytes, m_maxConnInflightBytes))
+    if (!reservation)
     {
-        RpcMetrics::instance().record("server", methodKey, now - startNs,
-                                      false, false, true);
-        SendError(conn, reqId, traceId, kRpcFrameServerBusy,
-                  "server busy: inflight or request memory limit");
+        LOG_ERROR("missing RPC quota reservation, req_id=%llu",
+                  static_cast<unsigned long long>(reqId));
+        SendError(conn, reqId, traceId, kRpcFrameServerErr,
+                  "request admission state missing");
         return;
     }
+    const size_t accountedBytes = reservation->bytes;
 
     std::shared_ptr<MprpcController> controller(new MprpcController());
     controller->setTraceId(traceId);
@@ -649,7 +745,7 @@ void RpcProvider::ProcessRequest(const TcpConnectionPtr &conn,
     context->controller = controller;
 
     // ---- 在途计数 + 投递业务线程池 ----
-    reservation.transfer();
+    reservation->transfer();
     RpcMetrics::instance().inflightUp("server", methodKey);
 
     google::protobuf::Closure *done =
@@ -659,7 +755,7 @@ void RpcProvider::ProcessRequest(const TcpConnectionPtr &conn,
                                           {
                                               try
                                               {
-                                                  // 请求排队期间若已取消，不再启动 handler
+                                                  // 请求排队期间若已取消，不再启动业务处理
                                                   if (context->activeCall->state.load(
                                                           std::memory_order_acquire) == 1)
                                                   {
@@ -751,7 +847,7 @@ void RpcProvider::OnResponse(RpcContext *context)
 void RpcProvider::SendResponse(const TcpConnectionPtr &conn, uint64_t reqId, uint64_t traceId,
                                google::protobuf::Message *response)
 {
-    // 先尝试压缩大响应，压缩失败或未变小时回退到原始 protobuf body
+    // 先尝试压缩较大的 body，压缩失败或压缩后未变小时回退到原始 body
     const size_t rawSize = response->ByteSizeLong();
     if (rawSize > kRpcFrameMaxBodySize)
     {
@@ -765,7 +861,7 @@ void RpcProvider::SendResponse(const TcpConnectionPtr &conn, uint64_t reqId, uin
 
     std::string packet;
 
-    // 大包压缩：省带宽，CPU 换网络（阈值/开关可配）
+    // 大包压缩：节省带宽并增加 CPU 开销（阈值和开关可配置）
     if (m_compress && rawSize >= m_compressMin && rawSize > 0)
     {
         std::string body(rawSize, '\0');
@@ -801,11 +897,15 @@ void RpcProvider::SendResponse(const TcpConnectionPtr &conn, uint64_t reqId, uin
     if (bodyOffset == kRpcFrameInvalidOffset)
     {
         LOG_ERROR("encode response failed, req_id=%lu", static_cast<unsigned long>(reqId));
+        SendError(conn, reqId, traceId, kRpcFrameServerErr,
+                  "response frame encoding failed");
         return;
     }
     if (!response->SerializeToArray(&packet[bodyOffset], static_cast<int>(rawSize)))
     {
         LOG_ERROR("serialize response failed, req_id=%lu", static_cast<unsigned long>(reqId));
+        SendError(conn, reqId, traceId, kRpcFrameServerErr,
+                  "response serialization failed");
         return;
     }
     conn->send(packet);
@@ -814,7 +914,7 @@ void RpcProvider::SendResponse(const TcpConnectionPtr &conn, uint64_t reqId, uin
 void RpcProvider::SendError(const TcpConnectionPtr &conn, uint64_t reqId, uint64_t traceId,
                             int32_t errCode, const std::string &errMsg)
 {
-    // 错误响应不携带 body，错误文本放在 protobuf 帧头中
+    // 错误响应的 args_size 为 0，错误文本放在 protobuf 帧头中
     RpcFrameHeader errorHeader;
     errorHeader.set_req_id(reqId);
     errorHeader.set_trace_id(traceId);
@@ -833,6 +933,6 @@ void RpcProvider::SendError(const TcpConnectionPtr &conn, uint64_t reqId, uint64
 
 void RpcProvider::DumpMetrics()
 {
-    // 定时器在 IO loop 中触发，指标快照自身使用原子计数读取
+    // 定时器在 IO EventLoop 中触发，指标快照自身使用原子计数读取
     RpcMetrics::instance().dump();
 }

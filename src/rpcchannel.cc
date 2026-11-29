@@ -125,7 +125,7 @@ void MprpcChannel::CallMethod(const google::protobuf::MethodDescriptor *method,
     const uint64_t req_id = m_reqId++;
 
     RpcFrameHeader header;
-    header.set_service_name(method->service()->name());
+    header.set_service_name(method->service()->full_name());
     header.set_method_name(method->name());
     header.set_req_id(req_id);
 
@@ -235,7 +235,7 @@ void MprpcChannel::CallMethod(const google::protobuf::MethodDescriptor *method,
             });
     }
 
-    // 先发布 pending 项，避免极短定时器在注册请求前触发并丢失超时事件
+    // 先发布到 m_pendingCalls，避免极短定时器在注册请求前触发并丢失超时事件
     TimerId timer = loop_->runAfter(
         static_cast<double>(timeoutMs) / 1000.0,
         [weak_this, req_id]()
@@ -358,6 +358,15 @@ void MprpcChannel::onMessage(const TcpConnectionPtr &conn, Buffer *buffer, Times
         }
 
         const RpcFrameHeader header = responseFrame_.header;
+        if (header.control() != 0)
+        {
+            LOG_ERROR("unexpected RPC control frame from %s",
+                      conn->peerAddress().toIpPort().c_str());
+            buffer->retrieveAll();
+            responseFrame_.reset();
+            conn->shutdown();
+            return;
+        }
         const size_t bodyOffset = 4 + responseFrame_.headerSize;
         const size_t bodySize = header.args_size();
         std::string body(buffer->peek() + bodyOffset, bodySize);
@@ -474,7 +483,7 @@ void MprpcChannel::sendRequestInLoop(uint64_t req_id, const std::string &packet)
 
 void MprpcChannel::onCancelCallback(uint64_t req_id)
 {
-    // RpcController 可能从任意调用线程发起取消，切回网络 loop 处理状态
+    // RpcController 可能从任意调用线程发起取消，切回网络 EventLoop 处理状态
     std::weak_ptr<MprpcChannel> weak_this = shared_from_this();
     loop_->queueInLoop([weak_this, req_id]()
                        {
@@ -486,7 +495,7 @@ void MprpcChannel::onCancelCallback(uint64_t req_id)
 
 void MprpcChannel::cancelInLoop(uint64_t req_id)
 {
-    // 删除 pending 项后再运行 done，避免回调重入时重复完成
+    // 从 m_pendingCalls 移除调用后再运行 done，避免回调重入时重复完成
     std::shared_ptr<PendingCall> call = takePendingCall(req_id);
     if (!call)
     {
@@ -508,7 +517,7 @@ void MprpcChannel::cancelInLoop(uint64_t req_id)
 
 void MprpcChannel::onTimeout(uint64_t req_id)
 {
-    // 定时器与响应在同一 loop 线程竞争，只有先取出 pending 的一方完成调用
+    // 定时器与响应在同一 EventLoop 线程竞争，只有先从 m_pendingCalls 取出调用的一方能完成调用
     std::shared_ptr<PendingCall> call = takePendingCall(req_id);
     if (!call)
     {
@@ -573,7 +582,7 @@ MprpcDiscoveryChannel::MprpcDiscoveryChannel(
     {
         throw std::invalid_argument("invalid discovery channel configuration");
     }
-    // Start 有界等待，若超时，首次调用时还会重试连接
+    // Start() 有界等待，若超时，首次调用时还会重试连接
     zkReady_ = ZkClient::global().Start(zkConnectTimeoutSec_);
     if (!zkReady_)
     {
@@ -696,7 +705,7 @@ void MprpcDiscoveryChannel::CallMethod(
     };
 
     if (!method || !request || !response ||
-        method->service()->name() != serviceName_)
+        method->service()->full_name() != serviceName_)
     {
         failCall("invalid RPC method or message for discovery channel");
         return;
@@ -747,7 +756,7 @@ void MprpcDiscoveryChannel::CallMethod(
     }
     if (initializeWatch)
     {
-        // 每个 service/method 首次调用时建立订阅，并立即读取现有实例
+        // 每个服务方法首次调用时建立订阅，并立即读取现有实例
         std::vector<std::string> children;
         std::weak_ptr<MprpcDiscoveryChannel> weakThis = self;
         const bool found = ZkClient::global().GetChildrenData(
@@ -782,7 +791,7 @@ void MprpcDiscoveryChannel::CallMethod(
         }
         else
         {
-            // 每个方法独立轮询实例，其余请求复用对应 endpoint 的连接
+            // 每个方法独立轮询实例，其余请求复用对应服务地址的连接
             size_t &next = nextEndpoint_[methodKey];
             selectedEndpoint = endpoints->second[next % endpoints->second.size()];
             next = (next + 1) % endpoints->second.size();
