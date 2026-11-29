@@ -104,7 +104,7 @@ private:
     std::unique_ptr<RpcThreadPool> m_workers; // 执行业务服务方法的工作线程池
 
     // 服务注册完成后只读，运行期间由 IO/工作线程共享
-    std::unordered_map<std::string, ServiceInfo> m_serviceMap;
+    std::unordered_map<std::string, ServiceInfo> m_serviceMap; // 已注册服务及方法描述符表
 
     // 运行期配置（Run() 里读取），字节预算按 wire body + 解压 body 估算
     int m_ioThreads = 4;      // IO 事件循环线程数

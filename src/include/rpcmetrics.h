@@ -35,22 +35,22 @@ private:
 
     struct Entry
     {
-        std::atomic<uint64_t> calls{0};
-        std::atomic<uint64_t> errors{0};
-        std::atomic<uint64_t> timeouts{0};
-        std::atomic<uint64_t> busy{0};
-        std::atomic<uint64_t> inflight{0};
-        std::atomic<uint64_t> inflightPeak{0};
-        std::atomic<uint64_t> latencyTotalNs{0};
-        std::atomic<uint64_t> latencyMaxNs{0};
+        std::atomic<uint64_t> calls{0};              // 本维度累计调用数
+        std::atomic<uint64_t> errors{0};             // 本维度累计业务或解析错误数
+        std::atomic<uint64_t> timeouts{0};           // 本维度累计超时数
+        std::atomic<uint64_t> busy{0};               // 本维度累计容量拒绝数
+        std::atomic<uint64_t> inflight{0};           // 当前在途调用数
+        std::atomic<uint64_t> inflightPeak{0};       // 在途调用峰值
+        std::atomic<uint64_t> latencyTotalNs{0};     // 累计调用延迟
+        std::atomic<uint64_t> latencyMaxNs{0};       // 最大调用延迟
         std::atomic<uint64_t> buckets[kBucketCount]; // 每个对数延迟区间的样本数
     };
 
     Entry *get(const std::string &scope, const std::string &method);
     static int bucketOf(int64_t ns);
 
-    std::mutex mu_;
-    std::map<std::string, std::unique_ptr<Entry>> entries_;
+    std::mutex mu_;                                         // 保护指标条目表及条目创建
+    std::map<std::string, std::unique_ptr<Entry>> entries_; // scope 和 method 对应的指标条目
     // 方法维度达到上限后汇总到此项，避免指标标签导致内存无限增长
     std::unique_ptr<Entry> overflowEntry_;
 };

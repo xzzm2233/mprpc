@@ -16,6 +16,8 @@ public:
 
     // 配置缺失、空值或格式/范围非法时返回调用方给定的默认值
     int LoadInt(const std::string &key, int def);
+    // 缺失、空值或格式非法时返回默认值，值越界时记录错误并返回默认值
+    int LoadInt(const std::string &key, int def, int min, int max);
     // 支持 1/0、true/false、yes/no、on/off，忽略字母大小写
     bool LoadBool(const std::string &key, bool def);
     // 缺失或空值时返回默认值，格式非法或非有限值时记录错误并返回默认值

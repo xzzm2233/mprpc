@@ -115,6 +115,25 @@ int MprpcConfig::LoadInt(const std::string &key, int def)
     return static_cast<int>(value);
 }
 
+int MprpcConfig::LoadInt(const std::string &key, int def, int min, int max)
+{
+    if (min > max)
+    {
+        LOG_ERROR("invalid integer range [%d,%d] for config [%s], using default",
+                  min, max, key.c_str());
+        return def;
+    }
+
+    const int value = LoadInt(key, def);
+    if (value < min || value > max)
+    {
+        LOG_ERROR("config [%s]=%d outside valid range [%d,%d], using %d",
+                  key.c_str(), value, min, max, def);
+        return def;
+    }
+    return value;
+}
+
 bool MprpcConfig::LoadBool(const std::string &key, bool def)
 {
     // 接受常见的 true/false 写法，未知值回退到默认值

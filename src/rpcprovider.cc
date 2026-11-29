@@ -20,8 +20,8 @@
 
 struct RpcActiveCall
 {
-    std::shared_ptr<MprpcController> controller;
-    // 0=active, 1=cancel requested, 2=completed，CAS 决定取消与完成的先后
+    std::shared_ptr<MprpcController> controller; // 本次活动调用的控制器
+    // 0=活动，1=已请求取消，2=已完成，CAS 决定取消与完成的先后
     std::atomic<int> state{0};
 };
 
@@ -75,7 +75,7 @@ struct RpcQuotaReservation
     std::atomic<int> *globalInflight;
     std::atomic<size_t> *globalBytes;
     std::shared_ptr<RpcConnStats> stats;
-    size_t bytes;
+    size_t bytes; // 本次请求要预留的字节数
     bool hasGlobalInflight = false;
     bool hasGlobalBytes = false;
     bool hasConnInflight = false;
@@ -145,19 +145,6 @@ struct RpcProviderZkNode
     bool ephemeral;
 };
 
-static int LoadBoundedInt(MprpcConfig &config, const std::string &key,
-                          int defaultValue, int minimum, int maximum)
-{
-    const int value = config.LoadInt(key, defaultValue);
-    if (value < minimum || value > maximum)
-    {
-        LOG_ERROR("config [%s]=%d outside valid range [%d,%d], using %d",
-                  key.c_str(), value, minimum, maximum, defaultValue);
-        return defaultValue;
-    }
-    return value;
-}
-
 void RpcProvider::NotifyService(google::protobuf::Service *service)
 {
     // 注册服务描述符和方法表，Run() 启动后这些表只读
@@ -210,30 +197,30 @@ void RpcProvider::Run()
     }
     const uint16_t port = static_cast<uint16_t>(parsedPort);
 
-    m_ioThreads = LoadBoundedInt(config, "rpcserveriothreads", 4, 1, 256);
-    m_maxInflight = LoadBoundedInt(config, "rpcmaxinflight", 1024, 1, INT_MAX);
+    m_ioThreads = config.LoadInt("rpcserveriothreads", 4, 1, 256);
+    m_maxInflight = config.LoadInt("rpcmaxinflight", 1024, 1, INT_MAX);
     // 新增全局并发及 payload 字节预算，旧 rpcmaxinflight 仍是连接级限制
     m_maxGlobalInflight =
-        LoadBoundedInt(config, "rpcmaxglobalinflight", 8192, 1, INT_MAX);
+        config.LoadInt("rpcmaxglobalinflight", 8192, 1, INT_MAX);
     m_maxGlobalInflightBytes = static_cast<size_t>(
-        LoadBoundedInt(config, "rpcmaxglobalinflightbytes", 512 * 1024 * 1024,
+        config.LoadInt("rpcmaxglobalinflightbytes", 512 * 1024 * 1024,
                        1, INT_MAX));
     m_maxConnInflightBytes = static_cast<size_t>(
-        LoadBoundedInt(config, "rpcmaxconninflightbytes", 128 * 1024 * 1024,
+        config.LoadInt("rpcmaxconninflightbytes", 128 * 1024 * 1024,
                        1, INT_MAX));
-    m_highWater = static_cast<size_t>(LoadBoundedInt(config, "rpchighwater", 8 * 1024 * 1024, 1, INT_MAX));
+    m_highWater = static_cast<size_t>(config.LoadInt("rpchighwater", 8 * 1024 * 1024, 1, INT_MAX));
     m_compress = config.LoadBool("rpccompress", true);
-    m_compressLevel = LoadBoundedInt(config, "rpccompresslevel", 3, ZSTD_minCLevel(), ZSTD_maxCLevel());
-    m_compressMin = static_cast<size_t>(LoadBoundedInt(config, "rpccompressmin", 8 * 1024, 0, INT_MAX));
-    m_metricsInterval = LoadBoundedInt(config, "rpcmetricsinterval", 10, 0, INT_MAX);
+    m_compressLevel = config.LoadInt("rpccompresslevel", 3, ZSTD_minCLevel(), ZSTD_maxCLevel());
+    m_compressMin = static_cast<size_t>(config.LoadInt("rpccompressmin", 8 * 1024, 0, INT_MAX));
+    m_metricsInterval = config.LoadInt("rpcmetricsinterval", 10, 0, INT_MAX);
 
     const unsigned hardwareThreadCount = std::thread::hardware_concurrency();
     const int defaultWorkers =
         hardwareThreadCount && hardwareThreadCount <= static_cast<unsigned>(INT_MAX / 2)
             ? static_cast<int>(hardwareThreadCount * 2)
             : 8;
-    const int workers = LoadBoundedInt(config, "rpcworkers", defaultWorkers, 1, 4096);
-    const int workerQueue = LoadBoundedInt(config, "rpcworkerqueue", 4096, 1, INT_MAX);
+    const int workers = config.LoadInt("rpcworkers", defaultWorkers, 1, 4096);
+    const int workerQueue = config.LoadInt("rpcworkerqueue", 4096, 1, INT_MAX);
 
     m_workers.reset(new RpcThreadPool(static_cast<size_t>(workers),
                                       static_cast<size_t>(workerQueue)));
@@ -558,8 +545,8 @@ void RpcProvider::ProcessRequest(const TcpConnectionPtr &conn,
     google::protobuf::Service *service = serviceEntry->second.service;
     const google::protobuf::MethodDescriptor *method = methodEntry->second;
 
-    // Reserve capacity before decompression and protobuf allocation. Account for
-    // both the retained wire body and its expanded representation
+    // 在解压和分配 protobuf 前预留容量
+    // 同时计入保留的 wire body 和解压后的 body
     const size_t rawBodySize = header.raw_size() == 0
                                    ? args.size()
                                    : static_cast<size_t>(header.raw_size());

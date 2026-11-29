@@ -30,14 +30,14 @@ public:
 private:
     void workerLoop();
 
-    const size_t threadNum_;
-    const size_t maxQueue_;
+    const size_t threadNum_; // 固定创建的工作线程数
+    const size_t maxQueue_;  // 等待执行任务的最大队列长度
 
-    mutable std::mutex mu_;
-    std::condition_variable cv_;
-    std::deque<std::function<void()> > queue_;
-    bool stopping_ = false; // 在 mu_ 保护下访问
-    std::vector<std::thread> workers_;
+    mutable std::mutex mu_;                   // 保护队列、停止标志和等待条件
+    std::condition_variable cv_;              // 通知工作线程有任务或线程池停止
+    std::deque<std::function<void()>> queue_; // 待执行任务队列
+    bool stopping_ = false;                   // 在 mu_ 保护下访问
+    std::vector<std::thread> workers_;        // 固定工作线程集合
 
-    std::atomic<uint64_t> rejected_{0};
+    std::atomic<uint64_t> rejected_{0}; // 生命周期内拒绝的任务提交次数
 };

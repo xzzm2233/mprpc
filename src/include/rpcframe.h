@@ -7,22 +7,22 @@
 #include <string>
 
 // 单帧限制：解析网络数据前先校验，避免异常长度导致过量分配
-const uint32_t kRpcFrameMaxHeaderSize = 1u * 1024 * 1024;
-const uint32_t kRpcFrameMaxBodySize = 64u * 1024 * 1024;
-const uint32_t kRpcFrameFlagCompressed = 0x0001; // body 使用 Zstandard 压缩
-const uint32_t kRpcFrameControlCancel = 1; // control 字段：协作式取消通知
-const size_t kRpcFrameInvalidOffset = static_cast<size_t>(-1);
+const uint32_t kRpcFrameMaxHeaderSize = 1u * 1024 * 1024;      // 单个 protobuf 帧头长度上限
+const uint32_t kRpcFrameMaxBodySize = 64u * 1024 * 1024;       // 单个请求或响应 body 长度上限
+const uint32_t kRpcFrameFlagCompressed = 0x0001;               // body 使用 Zstandard 压缩
+const uint32_t kRpcFrameControlCancel = 1;                     // control 字段：协作式取消通知
+const size_t kRpcFrameInvalidOffset = static_cast<size_t>(-1); // 帧编码失败时的哨兵偏移
 
 // 与 RpcHeader.err_code 共用的 RPC 错误码
 enum RpcFrameErrCode : int32_t
 {
-    kRpcFrameOk = 0,
-    kRpcFrameBadRequest = 400,
-    kRpcFrameNotFound = 404,
-    kRpcFrameCanceled = 499,
-    kRpcFrameServerBusy = 429,
-    kRpcFrameDeadlineExceeded = 408,
-    kRpcFrameServerErr = 500,
+    kRpcFrameOk = 0,                 // RPC 成功
+    kRpcFrameBadRequest = 400,       // 请求或响应数据非法
+    kRpcFrameNotFound = 404,         // 服务或方法不存在
+    kRpcFrameCanceled = 499,         // 调用被协作取消
+    kRpcFrameServerBusy = 429,       // 服务端容量或背压拒绝
+    kRpcFrameDeadlineExceeded = 408, // 调用 deadline 已耗尽
+    kRpcFrameServerErr = 500,        // 服务端处理失败
 };
 
 typedef mprpc::RpcHeader RpcFrameHeader;
@@ -53,12 +53,12 @@ struct RpcFrame
         kBody
     };
 
-    Stage stage = kSize;
-    uint32_t headerSize = 0;
-    RpcFrameHeader header;
-    int64_t startNs = 0; // 首字节到达时的 steady_clock 纳秒时间
+    Stage stage = kSize;     // 当前增量解析阶段
+    uint32_t headerSize = 0; // 已从长度前缀读取的帧头大小
+    RpcFrameHeader header;   // 当前帧解析出的 protobuf 帧头
+    int64_t startNs = 0;     // 首字节到达时的 steady_clock 纳秒时间
 
-    // 丢弃当前帧进度，准备解析下一帧。
+    // 丢弃当前帧进度，准备解析下一帧
     void reset() { *this = RpcFrame(); }
 
     // body 在当前可读缓冲区中的起始地址

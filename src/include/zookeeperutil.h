@@ -63,11 +63,11 @@ private:
     struct WatchCtx
     {
         // ZooKeeper 保存该上下文指针，直到句柄关闭前由 watches_ 保持其地址有效
-        ZkClient *client = nullptr;
-        std::string path;
+        ZkClient *client = nullptr; // 注册 watch 时所属的 ZooKeeper 客户端
+        std::string path;           // watch 对应的 ZooKeeper 路径
         // 一个底层 watch 扇出到多个 owner 的回调
-        std::map<void *, std::function<void()>> callbacks;
-        bool watchInstalled = false;
+        std::map<void *, std::function<void()>> callbacks; // owner 到变化回调的映射
+        bool watchInstalled = false;                       // 当前路径是否已安装一次性底层 watch
     };
 
     static void sessionWatcher(zhandle_t *zookeeperHandle, int eventType,
@@ -96,27 +96,27 @@ private:
 
     // 串行化句柄读写、ZooKeeper API 调用及关闭，避免操作已释放的句柄
     mutable std::mutex apiMu_;
-    zhandle_t *m_zhandle = nullptr;
+    zhandle_t *m_zhandle = nullptr; // 当前 ZooKeeper 会话句柄
 
     // connected_ 和 everConnected_ 仅由 stateMu_ 保护
     mutable std::mutex stateMu_;
     std::condition_variable stateCv_;
-    bool connected_ = false;
-    bool everConnected_ = false;
+    bool connected_ = false;     // 当前会话是否处于已连接状态
+    bool everConnected_ = false; // 当前进程是否曾成功连接过 ZooKeeper
 
     std::mutex cbMu_;
     // owner 用于批量注销，副本在锁外执行，避免用户回调重入时死锁
     std::vector<std::pair<void *, SessionCallback>> sessionCallbacks_;
 
-    std::mutex watchMu_;
+    std::mutex watchMu_; // 保护 watch 上下文和 owner 回调映射
     // 每个路径复用稳定的 WatchCtx，按 owner 保存订阅者，空集合表示已停用
     std::map<std::string, std::shared_ptr<WatchCtx>> watches_;
 
     std::atomic<bool> reinitPending_{false};
     // 单线程执行 watch、会话回调和重连任务，避免阻塞 ZooKeeper 原生回调线程
-    std::mutex taskMu_;
-    std::condition_variable taskCv_;
-    std::deque<std::function<void()>> tasks_;
-    bool stoppingTasks_ = false;
-    std::thread worker_;
+    std::mutex taskMu_;                       // 保护后台任务队列和停止标志
+    std::condition_variable taskCv_;          // 通知后台工作线程有任务或需要退出
+    std::deque<std::function<void()>> tasks_; // 待执行的会话、watch 和重连任务
+    bool stoppingTasks_ = false;              // 是否停止接收并执行后台任务
+    std::thread worker_;                      // 串行执行 ZooKeeper 后台任务的唯一工作线程
 };

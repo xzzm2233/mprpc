@@ -15,9 +15,9 @@ public:
     static MprpcConfig &GetConfig();
 
 private:
-    static MprpcConfig m_config;
-    MprpcApplication() {}
-    
+    static MprpcConfig m_config; // 进程级共享配置实例
+    MprpcApplication() {}        // 应用入口仅允许通过静态接口访问
+
     MprpcApplication(const MprpcApplication &) = delete;
     MprpcApplication(MprpcApplication &&) = delete;
 };

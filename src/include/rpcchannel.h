@@ -50,8 +50,8 @@ private:
     struct CallbackOwner
     {
         // TCP 回调只持弱引用，锁定成功后再调用，避免通道销毁后的悬空 this
-        std::mutex mutex;
-        std::weak_ptr<MprpcChannel> channel;
+        std::mutex mutex;                    // 保护弱引用通道所有权
+        std::weak_ptr<MprpcChannel> channel; // 通道的共享所有权，回调执行时临时提升
     };
 
     struct PendingCall;
@@ -78,29 +78,29 @@ private:
     // 必须保持有效直到调用完成回调
     struct PendingCall
     {
-        google::protobuf::RpcController *controller;
-        google::protobuf::Message *response;
-        google::protobuf::Closure *done;
-        TimerId timerId;
-        std::weak_ptr<TcpConnection> connection;
-        bool queued = false;
-        bool sent = false;
+        google::protobuf::RpcController *controller; // 本次调用使用的控制器
+        google::protobuf::Message *response;         // 接收服务端响应的消息
+        google::protobuf::Closure *done;             // 调用完成后执行的回调
+        TimerId timerId;                             // 本次调用的超时定时器
+        std::weak_ptr<TcpConnection> connection;     // 请求发送时使用的连接
+        bool queued = false;                         // 请求正在等待连接就绪
+        bool sent = false;                           // 请求是否已经发送到服务端
     };
 
-    EventLoop *loop_; // 非拥有指针，生命周期由创建方保证
-    TcpClient client_;
-    std::shared_ptr<CallbackOwner> callbackOwner_;
-    std::mutex disconnectedCallbackMutex_;
+    EventLoop *loop_;                              // 非拥有指针，生命周期由创建方保证
+    TcpClient client_;                             // 管理到直连服务端的 TCP 客户端
+    std::shared_ptr<CallbackOwner> callbackOwner_; // 为晚到的 TCP 回调保留通道弱引用
+    std::mutex disconnectedCallbackMutex_;         // 保护断连回调的设置与读取
 
-    std::atomic<uint64_t> m_reqId{0}; // 当前通道内递增的请求 ID
-    mutable std::mutex m_mutex;       // 保护跨线程访问的待完成调用表
-    std::unordered_map<uint64_t, std::shared_ptr<PendingCall>> m_pendingCalls;
-    RpcFrame responseFrame_; // 按连接保留响应半包解析进度
+    std::atomic<uint64_t> m_reqId{0};                                          // 当前通道内递增的请求 ID
+    mutable std::mutex m_mutex;                                                // 保护跨线程访问的待完成调用表
+    std::unordered_map<uint64_t, std::shared_ptr<PendingCall>> m_pendingCalls; // 按请求 ID 保存待完成调用
+    RpcFrame responseFrame_;                                                   // 按连接保留响应半包解析进度
 
-    // 暂存尚未发送的请求包，连接建立后按 req_id 检查 pending 状态再发送。
-    std::vector<std::pair<uint64_t, std::string>> m_unsentPackets;
+    // 暂存尚未发送的请求包，连接建立后按 req_id 检查 pending 状态再发送
+    std::vector<std::pair<uint64_t, std::string>> m_unsentPackets; // 等待发送的请求 ID 与数据包
     // 发现实例摘除时，在连接真正断开后通知外层回收子通道
-    std::function<void()> disconnectedCallback_;
+    std::function<void()> disconnectedCallback_; // TCP 断连时通知发现通道回收客户端
 };
 
 // 通过 ZooKeeper 的 /service/method 子节点发现实例，并按请求轮询实例
@@ -136,15 +136,17 @@ private:
     // 校验 IPv4:port 格式并转换为 InetAddress
     bool ParseEndpoint(const std::string &endpoint, InetAddress *address) const;
 
-    EventLoop *loop_;
-    const std::string serviceName_;
-    const double zkConnectTimeoutSec_;
-    mutable std::mutex discoveryMutex_;
-    std::condition_variable watchInitCv_;
-    std::unordered_map<std::string, std::vector<std::string>> methodEndpoints_;
-    std::unordered_map<std::string, size_t> nextEndpoint_;
-    std::unordered_map<std::string, std::shared_ptr<MprpcChannel>> clients_;
-    std::unordered_set<std::string> watchedPaths_;
-    std::unordered_set<std::string> initializingWatchPaths_;
-    bool zkReady_ = false;
+    EventLoop *loop_;                  // 调度 TCP 回调和发现通道清理任务的事件循环
+    const std::string serviceName_;    // 当前发现通道对应的服务名
+    const double zkConnectTimeoutSec_; // ZooKeeper 连接和首次等待超时时间
+
+    mutable std::mutex discoveryMutex_;   // 保护发现实例和 watch 初始化状态
+    std::condition_variable watchInitCv_; // 等待首次 watch 初始化完成
+
+    std::unordered_map<std::string, std::vector<std::string>> methodEndpoints_; // 方法对应的已发现实例
+    std::unordered_map<std::string, size_t> nextEndpoint_;                      // 每个方法下一次轮询的实例下标
+    std::unordered_map<std::string, std::shared_ptr<MprpcChannel>> clients_;    // endpoint 对应的复用客户端
+    std::unordered_set<std::string> watchedPaths_;                              // 已建立或正在建立订阅的 ZooKeeper 路径
+    std::unordered_set<std::string> initializingWatchPaths_;                    // 正在首次读取实例的 ZooKeeper 路径
+    bool zkReady_ = false;                                                      // ZooKeeper 会话是否已经连接
 };

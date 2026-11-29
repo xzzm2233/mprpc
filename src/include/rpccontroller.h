@@ -56,18 +56,18 @@ public:
     bool Idempotent() const { return idempotent_.load(std::memory_order_relaxed); }
 
 private:
-    std::atomic<bool> m_failed;
-    std::atomic<bool> m_canceled;
-    mutable std::mutex mu_; // 保护 m_errText / m_cancelCallback
-    std::string m_errText;
-    std::function<void()> m_cancelCallback;
-    std::vector<google::protobuf::Closure *> m_cancelNotifications;
+    std::atomic<bool> m_failed;                                     // 当前调用是否设置了失败状态
+    std::atomic<bool> m_canceled;                                   // 当前调用是否已请求取消
+    mutable std::mutex mu_;                                         // 保护 m_errText / m_cancelCallback
+    std::string m_errText;                                          // 失败原因
+    std::function<void()> m_cancelCallback;                         // channel 注册的一次性取消回调
+    std::vector<google::protobuf::Closure *> m_cancelNotifications; // 等待取消通知的 protobuf 回调
 
-    std::atomic<int64_t> rpcTimeoutMs_{0}; // 客户端超时配置，0 表示通道默认值
-    std::atomic<int64_t> deadlineMs_{0};
-    std::atomic<int64_t> deadlineStartNs_{0};
-    std::atomic<uint64_t> traceId_{0};
-    std::atomic<bool> idempotent_{false};
+    std::atomic<int64_t> rpcTimeoutMs_{0};    // 客户端超时配置，0 表示通道默认值
+    std::atomic<int64_t> deadlineMs_{0};      // 上游透传的 deadline 剩余预算
+    std::atomic<int64_t> deadlineStartNs_{0}; // 服务端记录 deadline 的单调时钟起点
+    std::atomic<uint64_t> traceId_{0};        // 请求追踪标识
+    std::atomic<bool> idempotent_{false};     // 调用方标记幂等，但框架不据此自动重试
 
     static int64_t steadyNowNs();
 };

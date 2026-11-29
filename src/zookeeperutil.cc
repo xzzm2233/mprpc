@@ -9,8 +9,8 @@
 #include <exception>
 #include <utility>
 
-static const int kSessionTimeoutMs = 30000;
-static const int kCreateRetries = 3;
+static const int kSessionTimeoutMs = 30000; // ZooKeeper 会话超时毫秒数
+static const int kCreateRetries = 3;        // 节点创建操作的最大重试次数
 
 // 启动客户端专属后台线程，ZooKeeper 原生 watcher 只负责派发轻量事件，
 // watcher 后续处理、用户回调和会话重建由该线程串行执行
