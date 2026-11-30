@@ -10,6 +10,7 @@
 
 #include <zstd.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cerrno>
 #include <climits>
@@ -19,7 +20,7 @@
 #include <thread>
 #include <utility>
 
-// 收到部分帧后等待剩余数据的最长时间
+// 单帧从开始等待到收齐（或丢弃干净）的最长时限；同帧内收到数据不重置
 static const double kRpcFrameReceiveTimeoutSec = 30.0;
 
 struct RpcActiveCall
@@ -133,7 +134,12 @@ struct RpcProviderConnState
     std::unique_ptr<RpcQuotaReservation> frameReservation;
     TimerId frameTimer;
     bool frameTimerArmed = false;
+    // 仅用于"字节流已无法定界"的场景（帧头非法或半包超时），一旦置位只能断开连接
     bool frameAborted = false;
+    // 当前帧已被准入拒绝：按长度丢弃剩余字节，不再做准入判断，也不重复回复 429
+    bool frameRejected = false;
+    // 还需丢弃多少字节才能对齐到下一帧起始位置
+    size_t frameDropRemaining = 0;
 };
 
 static std::unordered_map<const TcpConnection *, RpcProviderConnState> &
@@ -141,6 +147,42 @@ RpcProviderConnStates()
 {
     static thread_local std::unordered_map<const TcpConnection *, RpcProviderConnState> states;
     return states;
+}
+
+// 半包或正在丢弃的帧迟迟收不齐时，由定时器兜底关闭连接（此时流已无法定界）
+// 同一帧只 arm 一次且收到数据不重置，避免对端用慢速滴灌无限延长等待
+static void ArmFrameReceiveTimer(const TcpConnectionPtr &conn,
+                                 RpcProviderConnState &connectionState)
+{
+    if (connectionState.frameTimerArmed)
+    {
+        return;
+    }
+
+    std::weak_ptr<TcpConnection> weakConn = conn;
+    connectionState.frameTimerArmed = true;
+    connectionState.frameTimer = conn->getLoop()->runAfter(
+        kRpcFrameReceiveTimeoutSec, [weakConn]()
+        {
+            std::shared_ptr<TcpConnection> connection = weakConn.lock();
+            if (!connection)
+            {
+                return;
+            }
+            auto &states = RpcProviderConnStates();
+            auto state = states.find(connection.get());
+            if (state == states.end() || state->second.frameAborted)
+            {
+                return;
+            }
+            state->second.frameTimerArmed = false;
+            state->second.frameRejected = false;
+            state->second.frameDropRemaining = 0;
+            state->second.frameAborted = true;
+            LOG_ERROR("incomplete RPC frame timed out from %s",
+                      connection->peerAddress().toIpPort().c_str());
+            connection->shutdown();
+        });
 }
 
 // 注册到 ZK 的一个节点
@@ -205,7 +247,7 @@ void RpcProvider::Run()
 
     m_ioThreads = config.LoadInt("rpcserveriothreads", 4, 1, 256);
     m_maxInflight = config.LoadInt("rpcmaxinflight", 1024, 1, INT_MAX);
-    // 新增全局并发及请求体字节预算，旧 rpcmaxinflight 仍是连接级限制
+    // 全局并发与请求体字节预算；rpcmaxinflight 仍是连接级并发限制
     m_maxGlobalInflight =
         config.LoadInt("rpcmaxglobalinflight", 8192, 1, INT_MAX);
     m_maxGlobalInflightBytes = static_cast<size_t>(
@@ -436,6 +478,7 @@ void RpcProvider::OnHighWater(const TcpConnectionPtr &conn, size_t mark)
 
 void RpcProvider::OnWriteComplete(const TcpConnectionPtr &conn)
 {
+    // 输出缓冲排空：解除背压，重新允许该连接接收新请求
     auto connectionStateIterator = RpcProviderConnStates().find(conn.get());
     if (connectionStateIterator == RpcProviderConnStates().end() ||
         !connectionStateIterator->second.stats)
@@ -461,6 +504,31 @@ void RpcProvider::OnMessage(const TcpConnectionPtr &conn,
     {
         buffer->retrieveAll();
         return;
+    }
+
+    // 上一批数据里已判定拒绝的帧：只按剩余长度丢字节，把流对齐到下一帧
+    // 这里不做准入判断也不再回复 429，从而不影响同一连接上的其他请求
+    if (connectionState.frameRejected)
+    {
+        const size_t droppedNow =
+            std::min(buffer->readableBytes(), connectionState.frameDropRemaining);
+        buffer->retrieve(droppedNow);
+        connectionState.frameDropRemaining -= droppedNow;
+        if (connectionState.frameDropRemaining > 0)
+        {
+            // 还没对齐：等待剩余字节到达，由帧定时器兜底防止连接被长期占用
+            ArmFrameReceiveTimer(conn, connectionState);
+            return;
+        }
+
+        connectionState.frameRejected = false;
+        connectionState.frame.reset();
+        if (connectionState.frameTimerArmed)
+        {
+            conn->getLoop()->cancel(connectionState.frameTimer);
+            connectionState.frameTimerArmed = false;
+        }
+        // 对齐完成，继续解析同一批数据中后续的完整帧
     }
 
     for (;;)
@@ -489,6 +557,8 @@ void RpcProvider::OnMessage(const TcpConnectionPtr &conn,
             return;
         }
 
+        // 准入入口：帧头已解出（kBody）、是本请求帧（非控制帧）、且尚未为本帧预留配额。
+        // frameReservation 非空表示已预留，避免同一帧的半包重复扣配额
         if (connectionState.frame.stage == RpcFrame::kBody &&
             connectionState.frame.header.control() == 0 &&
             !connectionState.frameReservation)
@@ -508,30 +578,29 @@ void RpcProvider::OnMessage(const TcpConnectionPtr &conn,
             {
                 RpcMetrics::instance().record("server", "__admission__", 0,
                                               false, false, true);
+                // 帧头已解析、args_size 已知，流仍然可以定界：
+                // 只回一次 429，然后按帧长度丢弃后续字节，绝不因此断开连接，
+                // 否则会把"这一刻容量不够"放大成该连接上所有在途请求失败
                 SendError(conn, header.req_id(), header.trace_id(),
                           kRpcFrameServerBusy,
                           "server busy: inflight or request memory limit");
-                if (feedResult == RpcFrameFeedResult::kReady)
+
+                const size_t totalFrameSize = connectionState.frame.totalSize();
+                const size_t droppedNow = std::min(readable, totalFrameSize);
+                buffer->retrieve(droppedNow);
+                const size_t remainingBytes = totalFrameSize - droppedNow;
+                connectionState.frame.reset();
+
+                if (remainingBytes == 0)
                 {
-                    if (connectionState.frameTimerArmed)
-                    {
-                        conn->getLoop()->cancel(connectionState.frameTimer);
-                        connectionState.frameTimerArmed = false;
-                    }
-                    buffer->retrieve(connectionState.frame.totalSize());
-                    connectionState.frame.reset();
+                    // 本帧数据已在缓冲区中全部丢弃，继续解析下一帧
                     continue;
                 }
 
-                buffer->retrieveAll();
-                connectionState.frame.reset();
-                connectionState.frameAborted = true;
-                if (connectionState.frameTimerArmed)
-                {
-                    conn->getLoop()->cancel(connectionState.frameTimer);
-                    connectionState.frameTimerArmed = false;
-                }
-                conn->shutdown();
+                // 半包被拒：先记录丢弃进度，后续读事件里边收边丢
+                connectionState.frameRejected = true;
+                connectionState.frameDropRemaining = remainingBytes;
+                ArmFrameReceiveTimer(conn, connectionState);
                 return;
             }
             connectionState.frameReservation = std::move(reservation);
@@ -539,30 +608,9 @@ void RpcProvider::OnMessage(const TcpConnectionPtr &conn,
 
         if (feedResult == RpcFrameFeedResult::kNeedMore)
         {
-            if (readable > 0 && !connectionState.frameTimerArmed)
+            if (readable > 0)
             {
-                std::weak_ptr<TcpConnection> weakConn = conn;
-                connectionState.frameTimerArmed = true;
-                connectionState.frameTimer = conn->getLoop()->runAfter(
-                    kRpcFrameReceiveTimeoutSec, [weakConn]()
-                    {
-                        std::shared_ptr<TcpConnection> connection = weakConn.lock();
-                        if (!connection)
-                        {
-                            return;
-                        }
-                        auto &states = RpcProviderConnStates();
-                        auto state = states.find(connection.get());
-                        if (state == states.end() || state->second.frameAborted)
-                        {
-                            return;
-                        }
-                        state->second.frameTimerArmed = false;
-                        state->second.frameAborted = true;
-                        LOG_ERROR("incomplete RPC frame timed out from %s",
-                                  connection->peerAddress().toIpPort().c_str());
-                        connection->shutdown();
-                    });
+                ArmFrameReceiveTimer(conn, connectionState);
             }
             return;
         }
@@ -604,7 +652,7 @@ void RpcProvider::ProcessRequest(const TcpConnectionPtr &conn,
                                  int64_t startNs,
                                  std::unique_ptr<RpcQuotaReservation> reservation)
 {
-    // 校验准入、deadline_ms、服务方法及 protobuf 请求体后再投递业务线程池
+    // 配额已在 OnMessage 预留，这里校验 deadline、服务/方法是否存在，再做解压反序列化
     const RpcFrameHeader &header = frame.header;
     const uint64_t reqId = header.req_id();
     const uint64_t traceId = header.trace_id();
@@ -688,7 +736,7 @@ void RpcProvider::ProcessRequest(const TcpConnectionPtr &conn,
         return;
     }
 
-    // ---- 反序列化 ----
+    // ---- 解压并反序列化请求 ----
     std::string decompressedArgs;
     const std::string *requestArgs = &args;
     if ((header.flags() & kRpcFrameFlagCompressed) != 0)
@@ -744,7 +792,8 @@ void RpcProvider::ProcessRequest(const TcpConnectionPtr &conn,
     context->response = std::move(response);
     context->controller = controller;
 
-    // ---- 在途计数 + 投递业务线程池 ----
+    // ---- 移交配额所有权并投递业务线程池 ----
+    // 转移后由 OnResponse 负责归还：无论成功、失败还是被取消都只还一次
     reservation->transfer();
     RpcMetrics::instance().inflightUp("server", methodKey);
 
@@ -780,7 +829,8 @@ void RpcProvider::ProcessRequest(const TcpConnectionPtr &conn,
 
     if (!queued)
     {
-        // 队列满：回滚准入并回 429，done 仍然要 Run 一次以回收 context
+        // 队列满：429 已在此处发出，标记 rejected 让 OnResponse 跳过响应；
+        // 仍要 Run 一次 done，借 OnResponse 归还配额并回收 context
         context->rejected = true;
         RpcMetrics::instance().record("server", methodKey,
                                       RpcProviderSteadyNowNs() - startNs,

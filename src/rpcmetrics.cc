@@ -162,8 +162,7 @@ void RpcMetrics::dump()
             histogramCount += metricsEntryPointer->buckets[bucketIndex].load(std::memory_order_relaxed);
         }
 
-        // 用直方图分位数上界估算，histogramCount 为 0 时返回 -1
-        // 直方图只提供分桶上界的近似分位数
+        // 返回命中桶的下界，因此分位数是保守低估；histogramCount 为 0 时返回 -1
         auto quantile = [&](double quantileFraction) -> int64_t
         {
             if (histogramCount == 0)

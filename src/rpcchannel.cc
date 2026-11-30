@@ -15,9 +15,9 @@
 
 #include <arpa/inet.h>
 
+// CallMethod 未显式设置超时时使用的默认超时（毫秒）
 static const int64_t kMprpcChannelDefaultTimeoutMs = 30000;
 
-// MprpcChannel 通过 RpcChannel 提供异步请求/响应映射
 MprpcChannel::MprpcChannel(EventLoop *loop, const InetAddress &serverAddr)
     : loop_(loop),
       client_(loop, serverAddr, "MprpcChannel"),
@@ -284,6 +284,7 @@ void MprpcChannel::onConnection(const TcpConnectionPtr &conn)
             unsent.swap(m_unsentPackets);
         }
 
+        // 连接就绪：补发断线期间暂存的请求（仍以 m_pendingCalls 是否含该 req_id 为准）
         for (const auto &queuedPacket : unsent)
         {
             sendRequestInLoop(queuedPacket.first, queuedPacket.second);

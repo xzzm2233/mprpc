@@ -28,6 +28,7 @@ public:
 
     // 创建会话（如有必要）并等待连接成功，超时或关闭时返回 false
     bool Start(double timeoutSec = 10.0);
+    // 当前会话是否处于已连接状态
     bool connected() const;
 
     // 注册会话建立回调，已连接时也会异步收到当前会话通知

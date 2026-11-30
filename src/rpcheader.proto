@@ -14,6 +14,7 @@ message RpcHeader
   // 404 = service_name 或 method_name 不存在
   // 408 = deadline_ms 已耗尽
   // 429 = 服务端过载
+  // 499 = 调用被协作取消
   // 500 = 服务端内部错误
   string err_msg      = 6;
   uint64 trace_id    = 7;

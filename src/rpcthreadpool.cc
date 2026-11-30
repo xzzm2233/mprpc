@@ -87,7 +87,7 @@ void RpcThreadPool::workerLoop()
                      { return stopping_ || !queue_.empty(); });
             if (queue_.empty())
             {
-                // stop() 时队列已排空，工作线程退出
+                // 收到停止信号且队列已取空：此前已排队的任务都已执行完
                 return;
             }
             task = std::move(queue_.front());

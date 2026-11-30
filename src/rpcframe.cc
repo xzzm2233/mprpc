@@ -16,7 +16,7 @@ static bool IsValidRpcFrameHeader(const RpcFrameHeader &header)
         return false;
     }
 
-    // 控制帧不携带请求体，新字段对旧版 protobuf 对端仍是可忽略的未知字段
+    // 控制帧只有"取消"一种：必须无 body、无压缩、无错误码
     if (header.control() != 0)
     {
         return header.control() == kRpcFrameControlCancel &&
@@ -26,9 +26,11 @@ static bool IsValidRpcFrameHeader(const RpcFrameHeader &header)
 
     if ((header.flags() & kRpcFrameFlagCompressed) != 0)
     {
+        // 压缩帧必须同时给出压缩后长度和解压后长度
         return header.raw_size() != 0 && header.args_size() != 0;
     }
 
+    // 未压缩帧允许 raw_size 缺省为 0，否则必须与 args_size 一致
     return header.raw_size() == 0 || header.raw_size() == header.args_size();
 }
 

@@ -27,6 +27,8 @@
 
 class MprpcController;
 
+// 直连单个服务端的 RPC 通道：维护一条 TcpClient 连接，
+// 用 req_id 把并发请求的响应映射回各自的 Closure，并负责超时与协作取消
 class MprpcChannel : public google::protobuf::RpcChannel, public std::enable_shared_from_this<MprpcChannel>
 {
 public:
@@ -75,7 +77,7 @@ private:
     // 返回待完成表中的调用数，供发现通道判断连接是否可回收
     size_t pendingCallCount() const;
 
-    // 必须保持有效直到调用完成回调
+    // controller / response / done 是调用方提供的裸指针，必须保持有效直到 done 被 Run
     struct PendingCall
     {
         google::protobuf::RpcController *controller; // 本次调用使用的控制器
@@ -92,7 +94,8 @@ private:
     std::shared_ptr<CallbackOwner> callbackOwner_; // 为晚到的 TCP 回调保留通道弱引用
     std::mutex disconnectedCallbackMutex_;         // 保护断连回调的设置与读取
 
-    std::atomic<uint64_t> m_reqId{0};                                          // 当前通道内递增的请求 ID
+    // 从 1 开始递增，保证 req_id 非 0 且在同一通道内唯一
+    std::atomic<uint64_t> m_reqId;
     mutable std::mutex m_mutex;                                                // 保护跨线程访问的待完成调用表
     std::unordered_map<uint64_t, std::shared_ptr<PendingCall>> m_pendingCalls; // 按请求 ID 保存待完成调用
     RpcFrame responseFrame_;                                                   // 按连接保留响应半包解析进度
@@ -139,7 +142,7 @@ private:
 
     EventLoop *loop_;                  // 调度 TCP 回调和发现通道清理任务的事件循环
     const std::string serviceName_;    // 当前发现通道对应的服务名
-    const double zkConnectTimeoutSec_; // ZooKeeper 连接和首次等待超时时间
+    const double zkConnectTimeoutSec_; // 传给 ZkClient::Start 的连接等待超时（秒）
 
     mutable std::mutex discoveryMutex_;   // 保护发现实例和 watch 初始化状态
     std::condition_variable watchInitCv_; // 等待首次 watch 初始化完成

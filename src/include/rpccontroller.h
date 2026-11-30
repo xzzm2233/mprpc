@@ -17,7 +17,7 @@ public:
 
     // 清空上一次调用的状态，以便安全复用控制器
     void Reset();
-    // 查询当前调用是否失败，并读取或设置对应错误信息
+    // ---- 失败状态：Failed() 查询、ErrorText() 读取原因、SetFailed() 记录失败 ----
     bool Failed() const;
     std::string ErrorText() const;
     void SetFailed(const std::string &reason);

@@ -64,14 +64,15 @@ private:
         size_t accountedBytes = 0;                 // 按 args_size 和 raw_size 估算的请求体预算
 
         std::string methodKey;  // 由服务名和方法名组成的指标标签
-        int64_t startNs = 0;    // 帧首字节到达时刻
+        // 读齐 4 字节长度前缀的时刻，是延迟统计与 deadline 计算的起点
+        int64_t startNs = 0;
         int64_t deadlineNs = 0; // 0 表示无截止时间，非零值使用 steady_clock 纳秒
 
         std::unique_ptr<google::protobuf::Message> request;  // 反序列化后的请求消息
         std::unique_ptr<google::protobuf::Message> response; // 服务生成的响应消息
         std::shared_ptr<MprpcController> controller;         // 保存调用状态并提供协作取消接口
 
-        bool rejected = false; // 队列拒绝时抑制重复响应
+        bool rejected = false; // 线程池投递失败时抑制 OnResponse 重复发送响应
     };
 
     // 连接生命周期、请求读取和输出背压回调均由 IO EventLoop 调用

@@ -8,7 +8,7 @@
 
 // 单帧限制：解析网络数据前先校验，避免异常长度导致过量分配
 const uint32_t kRpcFrameMaxHeaderSize = 1u * 1024 * 1024;      // 单个 protobuf 帧头长度上限
-const uint32_t kRpcFrameMaxBodySize = 64u * 1024 * 1024;       // 单个请求或响应的 args_size 上限
+const uint32_t kRpcFrameMaxBodySize = 64u * 1024 * 1024;       // args_size 与 raw_size 的单帧上限
 const uint32_t kRpcFrameFlagCompressed = 0x0001;               // 请求或响应消息体使用 Zstandard 压缩
 const uint32_t kRpcFrameControlCancel = 1;                     // RpcHeader.control 字段：协作式取消通知
 const size_t kRpcFrameInvalidOffset = static_cast<size_t>(-1); // 帧编码失败时的哨兵偏移
@@ -56,7 +56,8 @@ struct RpcFrame
     Stage stage = kSize;     // 当前增量解析阶段
     uint32_t headerSize = 0; // 已从长度前缀读取的帧头大小
     RpcFrameHeader header;   // 当前帧解析出的 protobuf 帧头
-    int64_t startNs = 0;     // 首字节到达时的 steady_clock 纳秒时间
+    // 读齐 4 字节长度前缀时的 steady_clock 纳秒时间，是延迟统计和 deadline 的起点
+    int64_t startNs = 0;
 
     // 丢弃当前帧进度，准备解析下一帧
     void reset() { *this = RpcFrame(); }
