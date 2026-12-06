@@ -13,26 +13,13 @@
 #include <chrono>
 #include <cstddef>
 #include <memory>
-#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 class MprpcController;
-struct RpcActiveCall;
+struct RpcConnStats;
 struct RpcQuotaReservation;
-
-// 连接级准入状态，跨线程共享字段使用原子变量
-struct RpcConnStats
-{
-    std::atomic<int> inflight{0};         // 当前连接正在处理的请求数
-    std::atomic<size_t> inflightBytes{0}; // 当前连接已预留的请求体字节数
-    std::atomic<bool> overloaded{false};  // 是否因输出背压暂时拒绝新请求
-    int highWaterHits = 0;                // 当前连接触发的高水位次数，仅所属 EventLoop 线程访问
-    std::mutex activeMu;                  // 保护活动请求表
-    // 按请求 ID 查找可取消调用，弱引用不延长已完成调用的生命周期
-    std::unordered_map<uint64_t, std::weak_ptr<RpcActiveCall>> activeCalls;
-};
 
 class RpcProvider
 {
@@ -53,27 +40,8 @@ private:
         std::unordered_map<std::string, const google::protobuf::MethodDescriptor *> methods;
     };
 
-    // 一次业务调用的上下文：由 done 闭包负责回收
-    struct RpcContext
-    {
-        TcpConnectionPtr conn;                     // 承载本次 RPC 的客户端连接
-        uint64_t reqId = 0;                        // 本次请求的唯一标识
-        uint64_t traceId = 0;                      // 本次调用的追踪标识
-        std::shared_ptr<RpcConnStats> stats;       // 所属连接的准入统计状态
-        std::shared_ptr<RpcActiveCall> activeCall; // 支持协作取消的活动调用状态
-        size_t accountedBytes = 0;                 // 按 args_size 和 raw_size 估算的请求体预算
-
-        std::string methodKey;  // 由服务名和方法名组成的指标标签
-        // 读齐 4 字节长度前缀的时刻，是延迟统计与 deadline 计算的起点
-        int64_t startNs = 0;
-        int64_t deadlineNs = 0; // 0 表示无截止时间，非零值使用 steady_clock 纳秒
-
-        std::unique_ptr<google::protobuf::Message> request;  // 反序列化后的请求消息
-        std::unique_ptr<google::protobuf::Message> response; // 服务生成的响应消息
-        std::shared_ptr<MprpcController> controller;         // 保存调用状态并提供协作取消接口
-
-        bool rejected = false; // 线程池投递失败时抑制 OnResponse 重复发送响应
-    };
+    // 一次业务调用的上下文：定义在 rpcprovider.cc，由 done 闭包负责回收
+    struct RpcContext;
 
     // 连接生命周期、请求读取和输出背压回调均由 IO EventLoop 调用
     void OnConnection(const TcpConnectionPtr &conn);
