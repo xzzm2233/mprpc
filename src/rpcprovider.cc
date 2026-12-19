@@ -221,6 +221,18 @@ static void ArmFrameReceiveTimer(const TcpConnectionPtr &conn,
         });
 }
 
+// 帧已完整收齐或被完整丢弃时解除半包定时器，避免旧定时器误关闭正常连接
+static void DisarmFrameReceiveTimer(const TcpConnectionPtr &conn,
+                                    RpcProviderConnState &connectionState)
+{
+    if (!connectionState.frameTimerArmed)
+    {
+        return;
+    }
+    conn->getLoop()->cancel(connectionState.frameTimer);
+    connectionState.frameTimerArmed = false;
+}
+
 // 注册到 ZK 的一个节点
 struct RpcProviderZkNode
 {
@@ -559,11 +571,7 @@ void RpcProvider::OnMessage(const TcpConnectionPtr &conn,
 
         connectionState.frameRejected = false;
         connectionState.frame.reset();
-        if (connectionState.frameTimerArmed)
-        {
-            conn->getLoop()->cancel(connectionState.frameTimer);
-            connectionState.frameTimerArmed = false;
-        }
+        DisarmFrameReceiveTimer(conn, connectionState);
         // 对齐完成，继续解析同一批数据中后续的完整帧
     }
 
@@ -584,11 +592,7 @@ void RpcProvider::OnMessage(const TcpConnectionPtr &conn,
             buffer->retrieveAll();
             connectionState.frame.reset();
             connectionState.frameReservation.reset();
-            if (connectionState.frameTimerArmed)
-            {
-                conn->getLoop()->cancel(connectionState.frameTimer);
-                connectionState.frameTimerArmed = false;
-            }
+            DisarmFrameReceiveTimer(conn, connectionState);
             conn->shutdown(); // 流已无法定界，只能断开
             return;
         }
@@ -629,7 +633,8 @@ void RpcProvider::OnMessage(const TcpConnectionPtr &conn,
 
                 if (remainingBytes == 0)
                 {
-                    // 本帧数据已在缓冲区中全部丢弃，继续解析下一帧
+                    // 本帧数据已在缓冲区中全部丢弃，本帧结束，解除可能残留的半包定时器
+                    DisarmFrameReceiveTimer(conn, connectionState);
                     continue;
                 }
 
@@ -651,11 +656,7 @@ void RpcProvider::OnMessage(const TcpConnectionPtr &conn,
             return;
         }
 
-        if (connectionState.frameTimerArmed)
-        {
-            conn->getLoop()->cancel(connectionState.frameTimer);
-            connectionState.frameTimerArmed = false;
-        }
+        DisarmFrameReceiveTimer(conn, connectionState);
 
         const size_t totalFrameSize = connectionState.frame.totalSize();
         if (connectionState.frame.header.control() == kRpcFrameControlCancel)
